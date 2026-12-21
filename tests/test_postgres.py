@@ -71,6 +71,36 @@ class MigrationTest(unittest.TestCase):
             pg.restore_backup()
         self.run_command.assert_not_called()
 
+    def test_interrupted_first_initialization_can_retry(self):
+        pg.STATE.unlink()
+        Path('database.env').unlink()
+        self.volumes.clear()
+        self.output.return_value = ''
+
+        with patch.dict(os.environ, POSTGRES_IMAGE='postgres:18.7'):
+            with patch.object(pg, 'isolated_server', side_effect=RuntimeError('interrupted initdb')):
+                with self.assertRaisesRegex(RuntimeError, 'interrupted initdb'):
+                    pg.prepare_database()
+            state = pg.read_json(pg.STATE)
+            self.assertEqual(state['phase'], 'initializing')
+            Path('database.env').touch()
+            pg.guard()  # First failure can leave credentials without a volume.
+            self.volumes[pg.NEW] = {'Labels': {pg.LABEL: state['id']}}
+            pg.guard()  # Or it can leave an incomplete, owned volume.
+            with patch.object(pg, 'isolated_server'):
+                pg.prepare_database()
+            self.run_command.assert_any_call('podman', 'volume', 'rm', pg.NEW)
+            self.assertEqual(pg.read_json(pg.STATE), {'phase': 'ready'})
+            self.volumes.clear()
+            with self.assertRaisesRegex(RuntimeError, 'Missing database'):
+                pg.guard()
+
+    def test_isolated_postgres_output_is_not_forwarded(self):
+        with patch.object(pg.subprocess, 'run', return_value=Mock(returncode=0)):
+            with pg.isolated_server('postgres:18.7', 18, 'n8n-restore', 'mount'):
+                pass
+        self.assertIn('--log-driver=none', self.run_command.call_args_list[0].args)
+
     def prepare_backup(self):
         patch.dict(os.environ, MODULE_ID='n8n1', NODE_ID='1', AGENT_EVENT_SOURCE='node/1').start()
         patch.object(sys, 'argv', ['n8n-postgres', 'dump', '5']).start()
@@ -118,6 +148,26 @@ class MigrationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'not using'):
             self.notify()
         self.run_command.assert_not_called()
+
+    def test_destination_retires_copied_volume_after_its_own_backup(self):
+        self.prepare_backup()
+        self.target.update(Labels=None, CreatedAt='copied target')
+        self.source['CreatedAt'] = 'copied source'
+        with patch.object(sys, 'stdin', io.StringIO(json.dumps({'volumes': [pg.OLD, pg.NEW]}))):
+            pg.reconcile_clone()
+        self.assertFalse(pg.RECEIPT.exists())
+        self.notify()
+        self.run_command.assert_not_called()
+        with patch.object(pg, 'dump'), patch.object(pg.time, 'time', return_value=15):
+            pg.backup()
+        pg.cleanup()
+        self.target['CreatedAt'] = 'unrelated'
+        with self.assertRaisesRegex(RuntimeError, 'Target volume changed'):
+            self.notify()
+        self.run_command.assert_not_called()
+        self.target['CreatedAt'] = 'copied target'
+        self.notify()
+        self.run_command.assert_called_once_with('podman', 'volume', 'rm', pg.OLD)
 
 
 if __name__ == '__main__':

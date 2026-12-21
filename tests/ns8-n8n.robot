@@ -30,6 +30,13 @@ Qualify Instance
     ${host}=    Set Variable    ${module}.example.com
     ${private_dir}=    Evaluate    tempfile.mkdtemp(prefix="n8n-test-")    modules=tempfile
     TRY
+        IF    '${SCENARIO}' == 'install'
+            # Simulate interruption after credentials and the volume
+            # exist, before initdb creates PG_VERSION.
+            Checked Command    runagent -m ${module} configure-n8n
+            Checked Command    runagent -m ${module} podman volume create --label org.nethserver.n8n.migration=qa-init pgsql-data-v18
+            Checked Command    runagent -m ${module} python3 -c 'from pathlib import Path; Path("postgres-migration.json").write_text("""{"phase":"initializing","id":"qa-init"}""")'
+        END
         IF    $RUN_UI_TESTS.lower() == 'true'
             Import Resource    ${CURDIR}/../skills/ns8-n8n-tests/check.resource
             Run Browser Checks    seed    ${module}    ${host}    ${private_dir}/fixture.json
@@ -78,9 +85,11 @@ Exercise Failed Restore And Rollback
     [Arguments]    ${module}    ${host}
     # This row passes its CHECK on PG16 and fails during COPY on PG18.
     ${psql}=    Set Variable    runagent -m ${module} podman exec n8n-pgsql psql -v ON_ERROR_STOP=1 -U postgres -d n8n
-    Checked Command    ${psql} -c "CREATE TABLE qa_rollback (n int CHECK (current_setting('server_version_num')::int < 180000)); INSERT INTO qa_rollback VALUES (1)"
+    Checked Command    ${psql} -c "CREATE TABLE qa_rollback (n text CHECK (current_setting('server_version_num')::int < 180000)); INSERT INTO qa_rollback VALUES ('qa-private-copy-value')"
     ${rc}=    Execute Command    update-module ${IMAGE_URL} ${module}    return_stdout=False    return_rc=True
     Should Not Be Equal As Integers    ${rc}    0
+    ${logs}=    Checked Command    journalctl --no-pager -o cat CONTAINER_NAME=n8n-restore
+    Should Not Contain    ${logs}    qa-private-copy-value
     Checked Command    runagent -m ${module} podman volume exists pgsql-data
     Checked Command    runagent -m ${module} podman volume exists pgsql-data-v18
     Execute Command    runagent -m ${module} systemctl --user start n8n.service
@@ -94,6 +103,14 @@ Exercise Failed Restore And Rollback
 Check Backup And Restore
     [Arguments]    ${module}    ${host}    ${fixture}
     ${uuid}=    Checked Command    runagent -m ${module} printenv MODULE_UUID
+    ${move}=    Run task    clone-module    {"module":"${module}","node":1,"replace":true}
+    ${module}=    Set Variable    ${move}[module_id]
+    Should Match Regexp    ${module}    ^n8n[0-9]+$
+    Wait Until Keyword Succeeds    2 min    3 s    Check Running Module    ${module}    ${host}
+    ${moved_uuid}=    Checked Command    runagent -m ${module} printenv MODULE_UUID
+    Should Be Equal    ${uuid}    ${moved_uuid}
+    Checked Command    runagent -m ${module} podman volume exists pgsql-data
+    Check Postgres Version    ${module}    18
     ${ip}=    Checked Command    redis-cli --raw HGET node/1/vpn ip_address
     ${repo}=    Checked Command    api-cli run add-backup-repository --data '{"name":"QA","provider":"cluster","url":"webdav:http://${ip}:4694","password":"","parameters":{}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
     ${bid}=    Run task    add-backup    {"name":"QA","repository":"${repo}","schedule":"yearly","retention":1,"instances":["${module}"],"enabled":true}
