@@ -93,7 +93,7 @@ Check Backup And Restore
     [Arguments]    ${module}    ${host}    ${fixture}
     ${uuid}=    Checked Command    runagent -m ${module} printenv MODULE_UUID
     ${ip}=    Checked Command    redis-cli --raw HGET node/1/vpn ip_address
-    ${repo}=    Checked Command    api-cli run add-backup-repository --data '{"name":"QA","provider":"cluster","url":"webdav:http://${ip}:4694","password":"","parameters":{}}' | jq -er .id
+    ${repo}=    Checked Command    api-cli run add-backup-repository --data '{"name":"QA","provider":"cluster","url":"webdav:http://${ip}:4694","password":"","parameters":{}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
     ${bid}=    Run task    add-backup    {"name":"QA","repository":"${repo}","schedule":"yearly","retention":1,"instances":["${module}"],"enabled":true}
     Checked Command    runagent -m ${module} systemctl --user stop n8n.service
     ${rc}=    Execute Command    runagent -m ${module} module-backup ${bid}    return_stdout=False    return_rc=True
@@ -144,7 +144,8 @@ Check Running Module
 
 Check Candidate Images
     [Arguments]    ${module}
-    ${images}=    Checked Command    podman image inspect --format '{{index .Labels "org.nethserver.images"}}' ${IMAGE_URL}
+    # A forced update can remove the leader's cached tag. Inspect the module's copy.
+    ${images}=    Checked Command    runagent -m ${module} podman image inspect --format '{{index .Labels "org.nethserver.images"}}' ${IMAGE_URL}
     ${pins}=    Evaluate    {ref.rsplit('/', 1)[-1].split(':')[0]: ref for ref in $images.split()}
     FOR    ${container}    ${name}    IN    n8n-pgsql    postgres    n8n-server    n8n    n8n-runners    runners
         ${expected}=    Checked Command    runagent -m ${module} podman image inspect --format '{{.Id}}' ${pins}[${name}]
