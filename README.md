@@ -49,6 +49,58 @@ The above command will:
 
 After configuration n8n can be accessed under the set host/FQDN to configure an admin user.
 
+## Upgrading from PostgreSQL 16
+
+The first NS8 update from a PostgreSQL 16 release automatically copies
+the database to PostgreSQL 18. The editor, webhooks and scheduled workflows
+are unavailable during the copy. Drain running executions and arrange for
+webhook senders to retry. Allow time for the dump, restore and verification.
+
+Before updating, take an NS8 backup and record the current **numbered**
+module image. If upgrading from n8n 2, review the [n8n 3 breaking
+changes](https://docs.n8n.io/changelog/v30-breaking-changes/) as well.
+The space check estimates twice the size of the old database volume plus
+1 GiB of free space for the copy, indexes and transaction log. Leave extra
+space for image downloads and large databases.
+
+The module checks the schema and table counts before allowing n8n to use
+`pgsql-data-v18`. An instance that was stopped stays stopped. After the
+update, verify the owner login, workflows, credentials and execution history,
+then run an NS8 backup. The original `pgsql-data` volume is removed
+automatically once NS8 confirms a successful backup of the new database.
+If backups are disabled or fail, both volumes remain on disk.
+
+### Recovering a failed update
+
+Inspect the update log and migration phase on the module's node. Replace
+`n8n1` with the affected instance.
+
+    runagent -m n8n1 cat postgres-migration.json
+    runagent -m n8n1 systemctl --user status n8n.service n8n-pgsql.service n8n-server.service n8n-runners.service
+
+Correct the reported problem. Retry from the cluster leader with the same
+target image, substituting its tag for `<version>`.
+
+    update-module --force ghcr.io/nethserver/n8n:<version> n8n1
+
+* **converting** — PostgreSQL 16 still holds the authoritative data. Retry
+  rebuilds only the incomplete target created by this migration. To roll
+  back instead, confirm the update has ended and no migration helper
+  (`n8n-source` or `n8n-restore`) is running. Reinstall the exact previous
+  image from the leader, then restart the previously running service on
+  its node. For an instance previously on 0.0.6, use the commands below.
+    ```sh
+    update-module ghcr.io/nethserver/n8n:0.0.6 n8n1
+    runagent -m n8n1 systemctl --user restart n8n.service
+    ```
+
+* **starting** or **ready** — PostgreSQL 18 may have accepted writes.
+  Retry keeps PostgreSQL 18. Never reconnect the old volume. For disaster
+  recovery, restore a verified backup and account for any later writes.
+
+If the phase is missing or unknown, inspect the volumes and logs before
+taking any recovery action. Never remove a volume to force a retry.
+
 ## Smarthost setting discovery
 
 Some configuration settings, like the smarthost setup, are not part of the
