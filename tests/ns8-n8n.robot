@@ -45,15 +45,17 @@ Qualify Instance
             END
             Checked Command    update-module --verbose ${IMAGE_URL} ${module}
             Checked Command    runagent -m ${module} podman volume exists pgsql-data
-            IF    $image == $BASELINE_IMAGE
-                Checked Command    update-module --force ${IMAGE_URL} ${module}
-            END
         ELSE
             Checked Command    runagent -m ${module} systemctl --user restart n8n.service
         END
+        # A forced update can remove the leader's cached tag. Save the pins first.
+        ${images}=    Checked Command    podman image inspect --format '{{index .Labels "org.nethserver.images"}}' ${IMAGE_URL}
+        IF    $image == $BASELINE_IMAGE
+            Checked Command    update-module --force ${IMAGE_URL} ${module}
+        END
         Wait Until Keyword Succeeds    2 min    3 s    Check Running Module    ${module}    ${host}
         Check Postgres Version    ${module}    18
-        Check Candidate Images    ${module}
+        Check Candidate Images    ${module}    ${images}
         Checked Command    runagent -m ${module} sh -c 'test -r "$AGENT_INSTALL_DIR/skills/ns8-n8n-tests/check.resource" && test -r "$AGENT_INSTALL_DIR/skills/ns8-n8n-tests/SKILL.md"'
         IF    $RUN_UI_TESTS.lower() == 'true'
             Run Browser Checks    verify    ${module}    ${host}    ${private_dir}/fixture.json
@@ -143,9 +145,7 @@ Check Running Module
     Should Be Equal    ${redirect}    https://${host}/
 
 Check Candidate Images
-    [Arguments]    ${module}
-    # A forced update can remove the leader's cached tag. Inspect the module's copy.
-    ${images}=    Checked Command    runagent -m ${module} podman image inspect --format '{{index .Labels "org.nethserver.images"}}' ${IMAGE_URL}
+    [Arguments]    ${module}    ${images}
     ${pins}=    Evaluate    {ref.rsplit('/', 1)[-1].split(':')[0]: ref for ref in $images.split()}
     FOR    ${container}    ${name}    IN    n8n-pgsql    postgres    n8n-server    n8n    n8n-runners    runners
         ${expected}=    Checked Command    runagent -m ${module} podman image inspect --format '{{.Id}}' ${pins}[${name}]
