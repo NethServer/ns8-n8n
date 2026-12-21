@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Manage the rootless n8n database. All commands run in AGENT_STATE_DIR."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from uuid import uuid4
+
+OLD = 'pgsql-data'
+NEW = 'pgsql-data-v18'
+LABEL = 'org.nethserver.n8n.migration'
+STATE = Path('postgres-migration.json')
+BACKUP = Path('n8n.pg_dump')
+RECEIPT = Path('.postgres-backup.json')
+DB = 'n8n-pgsql'
+UNITS = ['n8n.service', 'n8n-pgsql.service', 'n8n-server.service', 'n8n-runners.service']
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def write_json(path, data):
+    tmp = path.with_suffix('.tmp')
+    with tmp.open('w') as stream:
+        json.dump(data, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+
+
+def read_json(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def output(*args, **kwargs):
+    return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def volume(name):
+    result = subprocess.run(['podman', 'volume', 'exists', name])
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    return json.loads(output('podman', 'volume', 'inspect', name))[0]
+
+
+def check_version(vol, major):
+    base = Path(vol['Mountpoint'])
+    directory = base / '18/docker' if major == 18 else base
+    version = output('podman', 'unshare', 'cat', directory / 'PG_VERSION')
+    require(version == str(major), f"Unexpected database version on {vol['Name']}")
+
+
+def guard():
+    # Also called on boot, reconfiguration, and smarthost events. Never
+    # let Podman create an empty replacement for an existing database.
+    state = read_json(STATE)
+    require(not state or state['phase'] in ('starting', 'ready'),
+            'Database conversion incomplete. Retry update-module --force.')
+    if volume(OLD):
+        require(state, 'PostgreSQL 16 needs migration before startup')
+    if state or Path('database.env').exists():
+        target = volume(NEW)
+        require(target and Path('database.env').is_file(), 'Missing database or credentials')
+        check_version(target, 18)
+
+
+def sql(container, query):
+    return output('podman', 'exec', '-i', container, 'psql', '-XqAt',
+                  '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'n8n', input=query)
+
+
+def verify_server(container, major):
+    require(sql(container, 'SHOW server_version_num;').startswith(str(major)),
+            f'Expected PostgreSQL {major}')
+
+
+def inventory(container):
+    # Compare every application column and row count before starting n8n,
+    # including executions, credentials and workflows. Never log their data.
+    return sql(container, r"""
+        SELECT table_name, column_name, udt_name, is_nullable
+        FROM information_schema.columns WHERE table_schema = 'public'
+        ORDER BY table_name COLLATE "C", ordinal_position;
+        SELECT format('SELECT %L, count(*) FROM public.%I', tablename, tablename)
+        FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename COLLATE "C"
+        \gexec
+    """)
+
+
+@contextmanager
+def isolated_server(image, major, name, mount):
+    # A separate, offline server also works for stopped installations.
+    # Wait for the final postgres process, not initdb's temporary server.
+    run('podman', 'run', '--detach', '--rm', '--name', name, '--network=none',
+        '--env-file=database.env', '--volume', mount, image)
+    try:
+        for _ in range(120):
+            if subprocess.run(['podman', 'exec', name, 'sh', '-ec',
+                               'test "$(cat /proc/1/comm)" = postgres && '
+                               'pg_isready -q -U postgres -d n8n']).returncode == 0:
+                verify_server(name, major)
+                yield name
+                return
+            time.sleep(1)
+        raise RuntimeError(f'{name} did not become ready')
+    finally:
+        run('podman', 'stop', '--ignore', '--time', '60', name)
+
+
+def dump(container, stream):
+    run('podman', 'exec', container, 'pg_dump', '-U', 'postgres', '--format=c', 'n8n',
+        stdout=stream)
+
+
+def restore(stream, expected=None):
+    with isolated_server(os.environ['POSTGRES_IMAGE'], 18, 'n8n-restore',
+                         NEW + ':/var/lib/postgresql:Z') as db:
+        run('podman', 'exec', '-i', db, 'pg_restore', '--single-transaction',
+            '--no-owner', '--no-privileges', '-U', 'postgres', '-d', 'n8n', stdin=stream)
+        if expected is not None:
+            require(inventory(db) == expected, 'Restored schema or table counts differ')
+        sql(db, 'ANALYZE;')
+
+
+def restore_backup():
+    require(not volume(NEW) and not volume(OLD), 'Refusing to overwrite an existing database')
+    write_json(STATE, {'phase': 'restoring'})
+    with BACKUP.open('rb') as stream:
+        restore(stream)
+    write_json(STATE, {'phase': 'ready'})
+    BACKUP.unlink()
+
+
+def verify_space(source):
+    size = int(output('podman', 'unshare', 'du', '-sb', source['Mountpoint']).split()[0])
+    # Allow one full dump, a second cluster and 1 GiB for WAL and indexes.
+    needed = 2 * size + 1024**3
+    available = shutil.disk_usage('.').free
+    require(available >= needed,
+            f'Insufficient space for PostgreSQL migration: need {needed} bytes, have {available}')
+
+
+def convert(state, source):
+    require(source['CreatedAt'] == state['source'], 'Source volume changed')
+    check_version(source, 16)
+    require(Path('database.env').is_file(), 'Missing database.env')
+    # Only a failed attempt with our unique label can be discarded.
+    target = volume(NEW)
+    if target:
+        require((target.get('Labels') or {}).get(LABEL) == state['id'],
+                'Refusing to overwrite an unrelated PostgreSQL 18 volume')
+        run('podman', 'volume', 'rm', NEW)
+    verify_space(source)
+    if subprocess.run(['podman', 'image', 'exists', state['image']]).returncode != 0:
+        run('podman', 'pull', state['image'])
+
+    run('systemctl', '--user', 'stop', *UNITS)
+    # The anonymous file is private, disjoint from backup state and removed
+    # by the kernel on exit, including termination during dump or restore.
+    with tempfile.TemporaryFile(dir='.') as stream:
+        with isolated_server(state['image'], 16, 'n8n-source',
+                             OLD + ':/var/lib/postgresql/data:Z') as db:
+            expected = inventory(db)
+            dump(db, stream)
+        stream.seek(0)
+        run('podman', 'volume', 'create', '--label', LABEL + '=' + state['id'], NEW)
+        restore(stream, expected)
+
+    # From here on PG18 can receive writes. Never replay PG16 on retry.
+    state['phase'] = 'starting'
+    write_json(STATE, state)
+
+
+def update():
+    source = volume(OLD)
+    state = read_json(STATE)
+    if not source and not state and not volume(NEW) and not Path('database.env').exists():
+        require(not os.getenv('TRAEFIK_HOST'), 'Missing database on configured instance')
+        return
+    if source and not state:
+        image = os.environ.get('PREV_POSTGRES_IMAGE', '')
+        if not re.fullmatch(r'docker.io/library/postgres:16[.]\d+', image):
+            # A repeated update may already have overwritten PREV_*.
+            image = 'docker.io/library/postgres:16.16'
+        state = {'phase': 'converting', 'source': source['CreatedAt'], 'id': str(uuid4()),
+                 'image': image, 'running': subprocess.run(
+                     ['systemctl', '--user', 'is-active', '--quiet', 'n8n.service']
+                 ).returncode == 0}
+        write_json(STATE, state)
+    if state.get('phase') == 'converting':
+        require(source, 'Missing PostgreSQL 16 volume')
+        convert(state, source)
+    guard()
+    if state.get('phase') != 'starting':
+        run('systemctl', '--user', 'try-restart', *UNITS)
+        return
+    if state['running']:
+        run('systemctl', '--user', 'restart', *UNITS)
+        url = 'http://127.0.0.1:' + os.environ['TCP_PORT'] + '/healthz/readiness'
+        for _ in range(120):
+            if subprocess.run(['curl', '-fs', '--max-time', '2', '-o', '/dev/null', url]).returncode == 0:
+                verify_server(DB, 18)
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError('n8n is not ready on PostgreSQL 18')
+    state['phase'] = 'ready'
+    write_json(STATE, state)
+    print('PostgreSQL 18 migration complete. Retaining PostgreSQL 16 until backup.', file=sys.stderr)
+
+
+def backup_id():
+    # Both hooks are children of the same NS8 module-backup process.
+    return [sys.argv[2:], os.getppid(), Path('/proc/sys/kernel/random/boot_id').read_text().strip()]
+
+
+def backup():
+    RECEIPT.unlink(missing_ok=True)
+    guard()
+    verify_server(DB, 18)
+    with BACKUP.open('wb') as stream:
+        dump(DB, stream)
+    state = read_json(STATE)
+    if state.get('source') and state['phase'] == 'ready' and len(sys.argv) > 2:
+        write_json(RECEIPT, {'id': state['id'], 'backup': backup_id()})
+
+
+def cleanup():
+    # NS8 calls this hook only after a successful Restic snapshot.
+    receipt = read_json(RECEIPT)
+    RECEIPT.unlink(missing_ok=True)
+    BACKUP.unlink(missing_ok=True)
+    state = read_json(STATE)
+    if not state.get('source') or state['phase'] != 'ready' or receipt != {
+            'id': state['id'], 'backup': backup_id()}:
+        return
+    verify_server(DB, 18)
+    target = volume(NEW)
+    require((target.get('Labels') or {}).get(LABEL) == state['id'], 'Target volume changed')
+    mounts = json.loads(output('podman', 'inspect', '--format', '{{json .Mounts}}', DB))
+    require(any(m.get('Name') == NEW and m['Destination'] == '/var/lib/postgresql'
+                for m in mounts), 'PostgreSQL 18 is not using the migrated volume')
+    source = volume(OLD)
+    if source:
+        require(source['CreatedAt'] == state['source'], 'Source volume changed')
+        check_version(source, 16)
+        # Without --force Podman refuses to remove a volume still in use.
+        run('podman', 'volume', 'rm', OLD)
+    write_json(STATE, {'phase': 'ready'})
+
+
+def locked_update():
+    # Newer cores already hold the backup lock on inherited descriptor 202.
+    # On older cores, acquire it here before touching the database.
+    with open('.module-backup.lock', 'a') as lock:
+        inherited = Path('/proc/self/fd/202')
+        fd = 202 if inherited.exists() and inherited.samefile(lock.name) else lock
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        update()
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    command = sys.argv[1]
+    try:
+        {'guard': guard, 'update': locked_update, 'dump': backup,
+         'cleanup': cleanup, 'restore': restore_backup}[command]()
+    except Exception as exc:
+        print(f'<3>PostgreSQL {command} failed: {exc}', file=sys.stderr)
+        if command == 'update' and os.environ.get('AGENT_COMFD'):
+            # Core logs individual hook failures but continues with cleanup.
+            # Tell the enclosing agent to fail this update and keep old images.
+            import agent
+            agent.set_status('validation-failed')
+        sys.exit(1)
