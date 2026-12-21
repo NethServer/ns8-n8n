@@ -159,23 +159,32 @@ async function createWorkflow(page, failed) {
   await page.goto(app + '/workflow/new');
   const menu = page.getByTestId('workflow-menu');
   await menu.waitFor();
-  const dialog = page.getByRole('dialog');
-  const survey = dialog.getByRole('button', { name: 'Get started', exact: true });
-  const skip = dialog.getByRole('button', { name: 'Skip', exact: true });
+  const dialogs = page.getByRole('dialog');
+  const survey = dialogs.getByRole('button', { name: 'Get started', exact: true });
+  const enrollment = page.getByTestId('communityPlusEnrollment-modal');
+  // The enrollment test ID is on the dialog in n8n 2 and its body in n8n 3.
+  const enrollmentDialog = dialogs.and(enrollment).or(dialogs.filter({ has: enrollment }));
+  const skip = enrollmentDialog.getByRole('button', { name: 'Skip', exact: true });
   if (await survey.isVisible()) {
     await survey.click();
     await skip.waitFor();
   }
   if (await skip.isVisible()) {
     await skip.click();
-    await dialog.waitFor({ state: 'hidden' });
+    await enrollment.waitFor({ state: 'hidden' });
     await page.goto(app + '/workflow/new');
   }
   await menu.click();
-  await page.getByTestId('workflow-menu-item-import').click();
-  const chooser = page.waitForEvent('filechooser');
-  await page.getByTestId('workflow-menu-item-import-from-file').click();
-  await (await chooser).setFiles({
+  const importMenu = page.getByTestId('workflow-menu-item-import');
+  const importFile = page.getByTestId('workflow-menu-item-import-from-file');
+  // n8n 3 puts Import JSON directly in the workflow menu.
+  await importMenu.or(importFile).first().waitFor();
+  if (await importMenu.isVisible()) await importMenu.click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    importFile.click(),
+  ]);
+  await chooser.setFiles({
     name: 'qualification.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(fixture)),
   });
   const imported = page.locator('[data-test-id="canvas-node"][data-node-name="' +
