@@ -337,7 +337,9 @@ def update():
         return
     if state['running']:
         if not service_active('n8n-server.service'):
-            run('systemctl', '--user', 'reset-failed', *UNITS)
+            for unit in UNITS:
+                if subprocess.run(['systemctl', '--user', 'is-failed', '--quiet', unit]).returncode == 0:
+                    run('systemctl', '--user', 'reset-failed', unit)
             run('systemctl', '--user', 'start', *UNITS)
         url = 'http://127.0.0.1:' + os.environ['TCP_PORT'] + '/healthz/readiness'
         deadline = time.monotonic() + 900
