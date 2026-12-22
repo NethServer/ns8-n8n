@@ -160,10 +160,15 @@ def isolated_server(image, major, name, mount):
         for _ in range(120):
             if subprocess.run(['podman', 'exec', name, 'sh', '-ec',
                                'test "$(cat /proc/1/comm)" = postgres && '
-                               'pg_isready -q -U postgres -d n8n']).returncode == 0:
+                               'pg_isready -q -U postgres -d n8n'],
+                              stderr=subprocess.DEVNULL).returncode == 0:
                 verify_server(name, major)
                 yield name
                 return
+            result = subprocess.run(['podman', 'container', 'exists', name])
+            if result.returncode == 1:
+                raise RuntimeError(f'{name} exited before PostgreSQL was ready')
+            result.check_returncode()
             time.sleep(1)
         raise RuntimeError(f'{name} did not become ready')
     finally:
@@ -233,7 +238,13 @@ def prepare_target(state, bind_path=None):
     if not target:
         opts = []
         if bind_path:
-            bind_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # The postgres user must traverse the volume root to reach PGDATA.
+            # Match NS8's additional-disk directory permissions.
+            mask = os.umask(0o022)
+            try:
+                bind_path.mkdir(mode=0o755, parents=True, exist_ok=True)
+            finally:
+                os.umask(mask)
             require(not contents({'Mountpoint': str(bind_path)}), 'PostgreSQL 18 destination is not empty')
             opts = ['--opt=type=bind', f'--opt=device={bind_path}']
         run('podman', 'volume', 'create', *opts, NEW)

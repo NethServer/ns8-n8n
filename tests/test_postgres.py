@@ -188,6 +188,22 @@ class MigrationTest(unittest.TestCase):
             pg.verify_space(self.source, bound.parents[1])
         self.output.assert_called_once_with('podman', 'unshare', 'du', '-sb', bound)
 
+    def test_new_bind_volume_root_is_traversable_by_postgres(self):
+        bound = Path.cwd() / 'extra/n8n1/pgsql-data-v18/_data'
+        del self.volumes[pg.NEW]
+
+        def create_volume(*args):
+            if args[:3] == ('podman', 'volume', 'create'):
+                self.volumes[pg.NEW] = {'Options': {'device': str(bound)}}
+
+        self.run_command.side_effect = create_volume
+        mask = os.umask(0o077)
+        try:
+            pg.prepare_target(self.state, bound)
+        finally:
+            os.umask(mask)
+        self.assertEqual(bound.stat().st_mode & 0o777, 0o755)
+
     def test_restore_accepts_precreated_empty_volumes(self):
         self.source['files'] = self.target['files'] = []
         pg.BACKUP.touch()
