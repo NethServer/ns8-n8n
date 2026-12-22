@@ -59,9 +59,13 @@ webhook senders to retry. Allow time for the dump, restore and verification.
 Before updating, take an NS8 backup and record the current **numbered**
 module image. If upgrading from n8n 2, review the [n8n 3 breaking
 changes](https://docs.n8n.io/changelog/v30-breaking-changes/) as well.
-The space check estimates twice the size of the old database volume plus
-1 GiB of free space for the copy, indexes and transaction log. Leave extra
-space for image downloads and large databases.
+Allow twice the size of the old database volume plus 1 GiB free on the
+destination disk for the temporary dump, database copy, indexes and
+transaction log. Leave extra space for image downloads. Fresh installs,
+restores and clones can assign `pgsql-data-v18` to an additional disk.
+During an update, the migration uses an existing empty destination volume.
+Otherwise it creates the destination alongside `pgsql-data` on an
+NS8-managed additional disk, or uses the default Podman disk.
 
 The module checks the schema and table counts before allowing n8n to use
 `pgsql-data-v18`. An instance that was stopped stays stopped. After the
@@ -83,8 +87,14 @@ target image, substituting its tag for `<version>`.
 
     update-module --force ghcr.io/nethserver/n8n:<version> n8n1
 
-* **converting** — PostgreSQL 16 still holds the authoritative data. Retry
-  rebuilds only the incomplete target created by this migration. To roll
+* **converting** — PostgreSQL 16 still holds the authoritative data. If a
+  preflight check failed while n8n was running, backups can still capture
+  that database. Retry or roll back before restarting the app or rebooting
+  the node. Moving the database volume in place with `volumectl move-volume`
+  preserves its migration identity. Retry the update after moving it.
+  Complete migration or roll back before cloning or moving the whole
+  instance to another node. Retry rebuilds only the incomplete target
+  created by this migration. To roll
   back instead, confirm the update has ended and no migration helper
   (`n8n-source` or `n8n-restore`) is running. Reinstall the exact previous
   image from the leader, then restart the previously running service on
@@ -95,6 +105,8 @@ target image, substituting its tag for `<version>`.
     ```
 
 * **starting** or **ready** — PostgreSQL 18 may have accepted writes.
+  Cutover waits up to 15 minutes for n8n readiness. If the time expires,
+  a retry waits for an active n8n server to finish its schema migrations.
   Retry keeps PostgreSQL 18. Never reconnect the old volume. For disaster
   recovery, restore a verified backup and account for any later writes.
 

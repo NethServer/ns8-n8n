@@ -26,13 +26,18 @@ class MigrationTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         self.run_command = patch.object(pg, 'run').start()
         self.output = patch.object(pg, 'output').start()
-        self.source = {'CreatedAt': 'original', 'Mountpoint': str(Path.cwd() / 'vol/_data')}
-        self.target = {'Labels': {pg.LABEL: 'migration'}}
+        self.source = {'CreatedAt': 'original', 'Mountpoint': str(Path.cwd() / 'vol/_data'),
+                       'files': ['PG_VERSION'], 'marker': 'source-db'}
+        self.target = {'Mountpoint': str(Path.cwd() / 'vol18/_data'),
+                       'files': ['18'], 'marker': 'migration'}
         self.volumes = {pg.OLD: self.source, pg.NEW: self.target}
         patch.object(pg, 'volume', side_effect=self.volumes.get).start()
+        patch.object(pg, 'contents', side_effect=lambda vol: vol.get('files', []) if vol else []).start()
+        patch.object(pg, 'identity', side_effect=lambda vol: vol.get('marker') if vol else None).start()
         patch.object(pg, 'check_version').start()
         patch.object(pg, 'verify_server').start()
-        self.state = {'phase': 'converting', 'source': 'original', 'id': 'migration',
+        patch.object(pg, 'service_active', return_value=False).start()
+        self.state = {'phase': 'converting', 'source': 'source-db', 'id': 'migration',
                       'running': False, 'image': 'postgres:16.16'}
         pg.write_json(pg.STATE, self.state)
         Path('database.env').touch()
@@ -47,14 +52,14 @@ class MigrationTest(unittest.TestCase):
 
     def test_low_disk_preserves_source_and_running_service(self):
         del self.volumes[pg.NEW]
-        self.output.side_effect = ['', '1024 pgsql-data']
+        self.output.side_effect = ['', str(Path.cwd()), '1024 pgsql-data']
         with patch.object(pg.shutil, 'disk_usage', return_value=Mock(free=1024)):
             with self.assertRaisesRegex(RuntimeError, 'Insufficient space'):
                 pg.update()
         self.run_command.assert_not_called()
 
     def test_unrelated_target_is_never_replaced(self):
-        self.target['Labels'] = {}
+        self.target['marker'] = 'another database'
         self.output.return_value = ''
         with self.assertRaisesRegex(RuntimeError, 'unrelated'):
             pg.update()
@@ -74,7 +79,8 @@ class MigrationTest(unittest.TestCase):
     def test_interrupted_first_initialization_can_retry(self):
         pg.STATE.unlink()
         Path('database.env').unlink()
-        self.volumes.clear()
+        del self.volumes[pg.OLD]
+        self.target.update(files=[], marker=None)
         self.output.return_value = ''
 
         with patch.dict(os.environ, POSTGRES_IMAGE='postgres:18.7'):
@@ -85,11 +91,12 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(state['phase'], 'initializing')
             Path('database.env').touch()
             pg.guard()  # First failure can leave credentials without a volume.
-            self.volumes[pg.NEW] = {'Labels': {pg.LABEL: state['id']}}
+            self.target.update(files=['18'], marker=state['id'])
             pg.guard()  # Or it can leave an incomplete, owned volume.
             with patch.object(pg, 'isolated_server'):
                 pg.prepare_database()
-            self.run_command.assert_any_call('podman', 'volume', 'rm', pg.NEW)
+            self.assertTrue(any(call.args[:3] == ('podman', 'unshare', 'find')
+                                for call in self.run_command.call_args_list))
             self.assertEqual(pg.read_json(pg.STATE), {'phase': 'ready'})
             self.volumes.clear()
             with self.assertRaisesRegex(RuntimeError, 'Missing database'):
@@ -136,7 +143,7 @@ class MigrationTest(unittest.TestCase):
     def test_replaced_source_is_preserved(self):
         self.prepare_backup()
         pg.cleanup()
-        self.source['CreatedAt'] = 'another volume'
+        self.source['marker'] = 'another database'
         with self.assertRaisesRegex(RuntimeError, 'Source volume changed'):
             self.notify()
         self.run_command.assert_not_called()
@@ -145,13 +152,13 @@ class MigrationTest(unittest.TestCase):
         self.prepare_backup()
         pg.cleanup()
         self.output.return_value = '[]'
-        with self.assertRaisesRegex(RuntimeError, 'not using'):
+        with self.assertRaisesRegex(RuntimeError, 'not using the expected'):
             self.notify()
         self.run_command.assert_not_called()
 
     def test_destination_retires_copied_volume_after_its_own_backup(self):
         self.prepare_backup()
-        self.target.update(Labels=None, CreatedAt='copied target')
+        self.target.update(CreatedAt='copied target')
         self.source['CreatedAt'] = 'copied source'
         with patch.object(sys, 'stdin', io.StringIO(json.dumps({'volumes': [pg.OLD, pg.NEW]}))):
             pg.reconcile_clone()
@@ -161,13 +168,62 @@ class MigrationTest(unittest.TestCase):
         with patch.object(pg, 'dump'), patch.object(pg.time, 'time', return_value=15):
             pg.backup()
         pg.cleanup()
-        self.target['CreatedAt'] = 'unrelated'
+        self.target['marker'] = 'unrelated'
         with self.assertRaisesRegex(RuntimeError, 'Target volume changed'):
             self.notify()
         self.run_command.assert_not_called()
-        self.target['CreatedAt'] = 'copied target'
+        self.target['marker'] = 'migration'
         self.notify()
         self.run_command.assert_called_once_with('podman', 'volume', 'rm', pg.OLD)
+
+    def test_idle_bind_volume_uses_device_and_preserves_identity(self):
+        bound = Path.cwd() / 'extra/n8n1/pgsql-data/_data'
+        self.source.update(Options={'device': str(bound)}, Mountpoint='', CreatedAt='moved')
+        self.assertEqual(pg.volume_path(self.source), bound)
+        self.assertTrue(pg.source_matches(self.source, self.state))
+        with patch.dict(os.environ, MODULE_ID='n8n1'):
+            self.assertEqual(pg.target_device(self.source), bound.parents[1] / pg.NEW / '_data')
+        self.output.return_value = '1024 pgsql-data'
+        with patch.object(pg.shutil, 'disk_usage', return_value=Mock(free=2**31)):
+            pg.verify_space(self.source, bound.parents[1])
+        self.output.assert_called_once_with('podman', 'unshare', 'du', '-sb', bound)
+
+    def test_restore_accepts_precreated_empty_volumes(self):
+        self.source['files'] = self.target['files'] = []
+        pg.BACKUP.touch()
+        with patch.object(pg, 'restore') as restore:
+            pg.restore_backup()
+        restore.assert_called_once()
+        self.assertEqual(pg.read_json(pg.STATE), {'phase': 'ready'})
+
+    def test_pre_cutover_backup_can_dump_running_pg16_without_retirement_receipt(self):
+        patch.object(sys, 'argv', ['n8n-postgres', 'dump', '5']).start()
+        self.output.return_value = json.dumps([
+            {'Name': pg.OLD, 'Destination': '/var/lib/postgresql/data'}])
+        with patch.object(pg, 'dump') as dump:
+            pg.backup()
+        dump.assert_called_once()
+        pg.verify_server.assert_called_once_with(pg.DB, 16)
+        self.assertFalse(pg.RECEIPT.exists())
+
+    def test_retry_waits_for_running_n8n_and_refreshes_previous_service_state(self):
+        pg.service_active.return_value = True
+        with patch.object(pg, 'convert') as convert:
+            def finish_conversion(state, _):
+                self.assertTrue(state['running'])
+                state['phase'] = 'starting'
+                pg.write_json(pg.STATE, state)
+            convert.side_effect = finish_conversion
+            with patch.dict(os.environ, TCP_PORT='5678'):
+                with patch.object(pg.subprocess, 'run', return_value=Mock(returncode=0)) as command:
+                    pg.update()
+        self.assertEqual(command.call_args.args[0][-1], 'http://127.0.0.1:5678/healthz/readiness')
+        self.run_command.assert_not_called()
+
+    def test_transfer_is_rejected_before_stopping_pg16(self):
+        with self.assertRaisesRegex(RuntimeError, 'roll back before cloning or moving'):
+            pg.check_transfer()
+        self.run_command.assert_not_called()
 
 
 if __name__ == '__main__':

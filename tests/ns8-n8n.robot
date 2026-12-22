@@ -32,9 +32,10 @@ Qualify Instance
     TRY
         IF    '${SCENARIO}' == 'install'
             # Simulate interruption after credentials and the volume
-            # exist, before initdb creates PG_VERSION.
+            # exist, before initdb creates PG_VERSION. Both volumes are
+            # bind-backed, as they can be on an additional disk.
             Checked Command    runagent -m ${module} configure-n8n
-            Checked Command    runagent -m ${module} podman volume create --label org.nethserver.n8n.migration=qa-init pgsql-data-v18
+            Checked Command    runagent -m ${module} bash -ec 'for name in pgsql-data pgsql-data-v18; do path="$AGENT_INSTALL_DIR/../qa-disks/$MODULE_ID/$name/_data"; mkdir -p "$path"; podman volume create --opt=type=bind --opt=device="$path" "$name"; done'
             Checked Command    runagent -m ${module} python3 -c 'from pathlib import Path; Path("postgres-migration.json").write_text("""{"phase":"initializing","id":"qa-init"}""")'
         END
         IF    $RUN_UI_TESTS.lower() == 'true'
@@ -52,6 +53,10 @@ Qualify Instance
             END
             Checked Command    update-module --verbose ${IMAGE_URL} ${module}
             Checked Command    runagent -m ${module} podman volume exists pgsql-data
+            IF    $image == $BASELINE_IMAGE
+                ${options}=    Checked Command    runagent -m ${module} podman volume inspect --format '{{index .Options "device"}}' pgsql-data-v18
+                Should End With    ${options}    /qa-disks/${module}/pgsql-data-v18/_data
+            END
         ELSE
             Checked Command    runagent -m ${module} systemctl --user restart n8n.service
         END
@@ -92,13 +97,21 @@ Exercise Failed Restore And Rollback
     Should Not Contain    ${logs}    qa-private-copy-value
     Checked Command    runagent -m ${module} podman volume exists pgsql-data
     Checked Command    runagent -m ${module} podman volume exists pgsql-data-v18
-    Execute Command    runagent -m ${module} systemctl --user start n8n.service
+    ${rc}=    Execute Command    runagent -m ${module} systemctl --user start n8n.service    return_stdout=False    return_rc=True
+    Should Not Be Equal As Integers    ${rc}    0
     Checked Command    ! runagent -m ${module} systemctl --user is-active --quiet n8n-server.service
     Checked Command    update-module ${BASELINE_IMAGE} ${module}
     Checked Command    runagent -m ${module} systemctl --user restart n8n.service
     Wait Until Keyword Succeeds    2 min    3 s    Check Running Module    ${module}    ${host}
     Check Postgres Version    ${module}    16
     Checked Command    ${psql} -c 'DROP TABLE qa_rollback'
+    # Recreate the volume from its data as a disk move does. Do this after
+    # removing the partial PG18 fixture, so the retry has to place it again.
+    Checked Command    runagent -m ${module} systemctl --user stop n8n.service
+    Checked Command    runagent -m ${module} podman volume rm pgsql-data-v18
+    Checked Command    runagent -m ${module} bash -ec 'path="$AGENT_INSTALL_DIR/../qa-disks/$MODULE_ID/pgsql-data/_data"; mkdir -p "$path"; src=$(podman volume inspect --format "{{.Mountpoint}}" pgsql-data); podman unshare cp -a "$src/." "$path/"; podman volume rm pgsql-data; podman volume create --opt=type=bind --opt=device="$path" pgsql-data'
+    Checked Command    runagent -m ${module} systemctl --user start n8n.service
+    Wait Until Keyword Succeeds    2 min    3 s    Check Running Module    ${module}    ${host}
 
 Check Backup And Restore
     [Arguments]    ${module}    ${host}    ${fixture}
