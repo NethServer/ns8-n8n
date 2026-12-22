@@ -5,7 +5,4 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-set -e
-
-echo "Dumping n8n postgres database"
-podman exec n8n-pgsql pg_dump -U postgres --format=c  n8n > n8n.pg_dump
+exec n8n-postgres dump "$@" >&2

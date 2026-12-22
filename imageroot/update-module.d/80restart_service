@@ -5,6 +5,4 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-exec 1>&2
-
-systemctl --user try-restart n8n.service
+exec n8n-postgres update >&2

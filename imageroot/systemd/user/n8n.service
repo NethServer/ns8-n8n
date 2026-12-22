@@ -18,6 +18,7 @@ Environment=PODMAN_SYSTEMD_UNIT=%n
 EnvironmentFile=-%S/state/environment
 Restart=always
 TimeoutStopSec=70
+ExecCondition=/usr/local/bin/runagent n8n-postgres guard
 ExecStartPre=/bin/rm -f %t/n8n.pid %t/n8n.pod-id
 ExecStartPre=/usr/bin/podman pod create --infra-conmon-pidfile %t/n8n.pid \
     --pod-id-file %t/n8n.pod-id \

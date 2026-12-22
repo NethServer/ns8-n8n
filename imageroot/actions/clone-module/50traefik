@@ -1,1 +1,23 @@
-../restore-module/50traefik
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import json
+import os
+import sys
+
+import agent
+import agent.tasks
+
+request = json.load(sys.stdin)
+host = os.getenv('TRAEFIK_HOST')
+
+if not request['replace']:
+    # The source still owns its hostname. Configure the copy separately.
+    agent.unset_env('TRAEFIK_HOST')
+elif host:
+    result = agent.tasks.run(agent_id=os.environ['AGENT_ID'], action='configure-module', data={
+        'host': host,
+        'http2https': os.getenv('TRAEFIK_HTTP2HTTPS', 'True') == 'True',
+        'timezone': os.getenv('TIMEZONE', 'UTC'),
+    })
+    agent.assert_exp(result['exit_code'] == 0, 'The configure-module subtask failed!')
