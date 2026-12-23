@@ -44,7 +44,7 @@ buildah config --entrypoint=/ \
     --label="org.nethserver.rootfull=0" \
     --label="org.nethserver.volumes=pgsql-data-v18" \
 	--label="org.nethserver.min-core=3.20.1" \
-    --label="org.nethserver.images=docker.io/library/postgres:18.7 docker.io/n8nio/n8n:3.7.1 docker.io/n8nio/runners:3.7.1" \
+    --label="org.nethserver.images=docker.io/library/postgres:18.7 docker.io/n8nio/n8n:3.7.4 docker.io/n8nio/runners:3.7.1" \
     --label="org.nethserver.tcp-ports-demand=1" \
     "${container}"
 # Commit the image
