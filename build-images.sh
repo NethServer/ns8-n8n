@@ -22,7 +22,7 @@ corepack_version=0.37.0
 container=$(buildah from scratch)
 
 # A fresh builder uses this checkout's Node and Corepack pins.
-builder=$(buildah from -v "${PWD}:/usr/src:Z" docker.io/library/node:26.15.0-slim)
+builder=$(buildah from -v "${PWD}:/usr/src:Z" docker.io/library/node:26.15.1-slim)
 trap 'buildah rm "${builder}" >/dev/null' EXIT
 buildah run "${builder}" sh -c "npm install -g corepack@${corepack_version} && corepack enable"
 
